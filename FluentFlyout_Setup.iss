@@ -1,6 +1,6 @@
 ; Inno Setup Script for FluentFlyout
 #define MyAppName "FluentFlyout"
-#define MyAppVersion "2.16.1"
+#define MyAppVersion "2.17.0"
 #define MyAppPublisher "FluentFlyout"
 #define MyAppURL "https://github.com/unchihugo/FluentFlyout"
 #define MyAppExeName "FluentFlyout.exe"
