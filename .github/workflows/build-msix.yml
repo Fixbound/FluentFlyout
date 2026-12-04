@@ -9,8 +9,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: microsoft-store-publish-9N45NSM4TNBP
+  cancel-in-progress: false
+
 jobs:
   build:
+    if: github.repository == 'unchihugo/FluentFlyout'
     runs-on: windows-latest
 
     strategy:
@@ -94,6 +99,24 @@ jobs:
             /p:PackageCertificatePassword="$env:PFX_PASSWORD" `
             /p:GenerateTestArtifacts=true
 
+      - name: Locate Store upload package
+        if: matrix.configuration == 'Release'
+        id: store-package
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem `
+            -Path "$env:GITHUB_WORKSPACE\AppxPackages" `
+            -Filter '*.msixupload' `
+            -File `
+            -Recurse)
+
+          if ($packages.Count -ne 1) {
+            $found = ($packages.FullName -join [Environment]::NewLine)
+            throw "Expected exactly one .msixupload package, but found $($packages.Count).`n$found"
+          }
+
+          "path=$($packages[0].FullName)" >> $env:GITHUB_OUTPUT
+
       - name: Prepare installer structure
         shell: pwsh
         run: |
@@ -120,58 +143,21 @@ jobs:
           name: FluentFlyout_${{ env.APP_VERSION }}_${{ env.PLATFORM }}_${{ matrix.configuration == 'GitHub Release' && 'Installer' || 'Release' }}
           path: InstallerOutput\
 
-      - name: Publish GitHub Release installer
-        if: matrix.configuration == 'GitHub Release'
+      - name: Setup Microsoft Store CLI
+        if: matrix.configuration == 'Release'
+        uses: microsoft/microsoft-store-apppublisher@v1.4
+
+      - name: Configure Microsoft Store credentials
+        if: matrix.configuration == 'Release'
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $zipName = "FluentFlyout_${{ env.APP_VERSION }}_${{ env.PLATFORM }}_Installer.zip"
-          $zipPath = "$env:GITHUB_WORKSPACE\$zipName"
-          Remove-Item $zipPath -ErrorAction Ignore
-          Compress-Archive -Path "InstallerOutput\*" -DestinationPath $zipPath
+          msstore reconfigure `
+            --tenantId 'eca1c770-2170-43fe-a5c1-fc1006748f9a' `
+            --sellerId '89329040' `
+            --clientId '2087cf02-d592-4753-ae3a-52b412bede97' `
+            --clientSecret '${{ secrets.MS_ENTRA_KEY }}'
 
-          $sha = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
-          $shaFile = "$zipPath.sha256"
-          "$sha  $zipName" | Out-File -FilePath $shaFile -Encoding ascii
-
-          $tag = "v${{ env.APP_VERSION }}"
-          $checksumBlock = "GitHub Release x64 installer: $zipName`nGitHub Release x64 checksum: $sha"
-
-          $releaseExists = $false
-          $existingNotes = ""
-          try {
-            $viewOutput = gh release view $tag --json body -q .body 2>$null
-            if ($LASTEXITCODE -eq 0 -and $null -ne $viewOutput) {
-              $releaseExists = $true
-              $existingNotes = $viewOutput
-            }
-          } catch {
-            $releaseExists = $false
-          }
-
-          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.txt"
-          if (-not $releaseExists) {
-            $checksumBlock | Out-File -FilePath $notesFile -Encoding utf8
-            gh release create $tag --title "FluentFlyout $tag" --notes-file $notesFile
-          } else {
-            if ($existingNotes -match 'GitHub Release x64 checksum:\s*[0-9a-fA-F]{64}') {
-              $updatedNotes = $existingNotes -replace 'GitHub Release x64 checksum:\s*[0-9a-fA-F]{64}', "GitHub Release x64 checksum: $sha"
-              if ($updatedNotes -match 'GitHub Release x64 installer:\s*\S+') {
-                $updatedNotes = $updatedNotes -replace 'GitHub Release x64 installer:\s*\S+', "GitHub Release x64 installer: $zipName"
-              }
-            } elseif ($existingNotes -match 'GitHub Release x64\D*?[0-9a-fA-F]{64}') {
-              $updatedNotes = $existingNotes -replace 'GitHub Release x64\D*?[0-9a-fA-F]{64}', "GitHub Release x64 checksum: $sha"
-            } else {
-              $updatedNotes = if ([string]::IsNullOrWhiteSpace($existingNotes)) {
-                $checksumBlock
-              } else {
-                "$existingNotes`n`n$checksumBlock"
-              }
-            }
-            $updatedNotes | Out-File -FilePath $notesFile -Encoding utf8
-            gh release edit $tag --notes-file $notesFile
-          }
-
-          gh release upload $tag $zipPath --clobber
-          gh release upload $tag $shaFile --clobber
+      - name: Publish to Microsoft Store
+        if: matrix.configuration == 'Release'
+        shell: pwsh
+        run: msstore publish '${{ steps.store-package.outputs.path }}' -id '9N45NSM4TNBP'
