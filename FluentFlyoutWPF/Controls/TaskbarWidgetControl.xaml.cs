@@ -10,6 +10,8 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
 using Windows.Media.Control;
 using Wpf.Ui.Controls;
 
@@ -50,14 +52,8 @@ public partial class TaskbarWidgetControl : UserControl
     private string _cachedArtistText = string.Empty;
     private double _cachedTitleWidth = 0;
     private double _cachedArtistWidth = 0;
-    private double _cachedTitleContainerWidth = -1;
-    private double _cachedArtistContainerWidth = -1;
+    private double _cachedTextContainerWidth = -1;
     private readonly int _extraMarginForText = 6; // additional margin to avoid text clipping
-
-    private double _cachedTitleOpacityMaskWidth = -1;
-    private double _cachedArtistOpacityMaskWidth = -1;
-    private LinearGradientBrush? _cachedTitleOpacityMask;
-    private LinearGradientBrush? _cachedArtistOpacityMask;
 
     private string _actualTitle = string.Empty;
     private string _actualArtist = string.Empty;
@@ -68,14 +64,25 @@ public partial class TaskbarWidgetControl : UserControl
     private MainWindow? _mainWindow;
     private bool _isPaused;
     private bool _isVertical;
+    private bool _isTaskbarOnLeft;
     private bool _isSmallTaskbar;
+    private readonly DispatcherTimer _seekbarTimer;
+    private TimeSpan _timelinePosition;
+    private TimeSpan _timelineDuration;
+    private DateTimeOffset _timelineUpdatedAt;
+    private bool _timelineIsPlaying;
+    private int _lastSeekbarMode = -1;
 
     private readonly FantCover _songCover;
+    private readonly TextMarquee _titleMarquee;
+    private readonly TextMarquee _artistMarquee;
 
     public TaskbarWidgetControl()
     {
         InitializeComponent();
-        _songCover = new FantCover(SongImageBorder, SongImage, _scale);
+        _songCover = new FantCover(SongImageContent, SongImage);
+        _titleMarquee = new TextMarquee(SongTitle, SongTitleContainer);
+        _artistMarquee = new TextMarquee(SongArtist, SongArtistContainer);
 
         // Apply Windows theme colors (independent of the app theme setting)
         ApplyWindowsTheme();
@@ -87,7 +94,10 @@ public partial class TaskbarWidgetControl : UserControl
         {
             var rect = new RectangleGeometry(new Rect(0, 0, MainBorder.ActualWidth, MainBorder.ActualHeight), 6, 6);
             MainBorder.Clip = rect;
+            RefreshSeekbarProgress();
         };
+
+        SongImageBorder.SizeChanged += (_, _) => RefreshSeekbarProgress();
 
         // for hover animation
         if (MainBorder.Background is not SolidColorBrush)
@@ -97,6 +107,12 @@ public partial class TaskbarWidgetControl : UserControl
         }
 
         Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
+
+        _seekbarTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(100)
+        };
+        _seekbarTimer.Tick += (_, _) => RefreshSeekbarProgress();
 
         // Initialize control order
         ReorderControls();
@@ -120,11 +136,15 @@ public partial class TaskbarWidgetControl : UserControl
             MainStackPanel.Children.Add(ControlsStackPanel);
             ControlsStackPanel.Margin = new Thickness(8, 0, 0, 0);
         }
+
+        // moving the controls moves the cover without changing any size
+        _songCover.SnapAfterLayout();
     }
 
-    public void SetVerticalMode(bool isVertical)
+    public void SetVerticalMode(bool isVertical, bool isTaskbarOnLeft = true)
     {
         _isVertical = isVertical;
+        _isTaskbarOnLeft = isTaskbarOnLeft;
         SongInfoStackPanel.Visibility = isVertical ? Visibility.Collapsed : Visibility.Visible;
         SongArtistContainer.Visibility = !_isSmallTaskbar && !isVertical && !string.IsNullOrEmpty(_actualArtist)
             ? Visibility.Visible
@@ -140,6 +160,15 @@ public partial class TaskbarWidgetControl : UserControl
             button.RenderTransformOrigin = new System.Windows.Point(0.5, 0.5);
             button.RenderTransform = (Transform?)counterRotate ?? Transform.Identity;
         }
+
+        // The widget itself is rotated by TaskbarWindow on vertical taskbars.
+        // Its local bottom edge becomes the visual left edge after rotation;
+        // use the local top edge on a right-side taskbar so the seekbar appears on the right.
+        BottomProgressContainer.VerticalAlignment = !isVertical || isTaskbarOnLeft
+            ? VerticalAlignment.Bottom
+            : VerticalAlignment.Top;
+
+        UpdateSeekbarPresentation();
     }
 
     public void SetSmallTaskbarMode(bool isSmallTaskbar)
@@ -169,6 +198,10 @@ public partial class TaskbarWidgetControl : UserControl
             button.Width = controlButtonSize;
             button.Height = controlButtonSize;
         }
+
+        CoverProgressRing.Width = coverImageSize;
+        CoverProgressRing.Height = coverImageSize;
+        UpdateSeekbarPresentation();
     }
 
     private void UpdateAlbumArtCutoutMask(bool showCutout)
@@ -204,6 +237,188 @@ public partial class TaskbarWidgetControl : UserControl
         _mainWindow = mainWindow;
     }
 
+    public void UpdatePlaybackProgress(TimeSpan position, TimeSpan duration, DateTimeOffset lastUpdatedAt, bool isPlaying)
+    {
+        Dispatcher.Invoke(() =>
+        {
+            _timelinePosition = position < TimeSpan.Zero ? TimeSpan.Zero : position;
+            _timelineDuration = duration > TimeSpan.Zero ? duration : TimeSpan.Zero;
+            _timelineUpdatedAt = lastUpdatedAt;
+            _timelineIsPlaying = isPlaying;
+            if (_timelineDuration > TimeSpan.Zero && _timelineIsPlaying)
+            {
+                if (!_seekbarTimer.IsEnabled)
+                    _seekbarTimer.Start();
+            }
+            else
+            {
+                _seekbarTimer.Stop();
+            }
+
+            UpdateSeekbarPresentation();
+            RefreshSeekbarProgress();
+        });
+    }
+
+    public void StopPlaybackProgress()
+    {
+        if (Dispatcher.CheckAccess())
+            _seekbarTimer.Stop();
+        else
+            Dispatcher.BeginInvoke(() => _seekbarTimer.Stop());
+    }
+
+    private void UpdateSeekbarPresentation()
+    {
+        int mode = SettingsManager.Current.TaskbarWidgetSeekbarMode;
+        if (mode is < 0 or > 2)
+            mode = 0;
+
+        bool hasProgress = _timelineDuration > TimeSpan.Zero;
+        bool presentationChanged = mode != _lastSeekbarMode;
+        _lastSeekbarMode = mode;
+        bool showBottomLine = mode == 1 && !_isVertical;
+        MainStackPanel.Margin = new Thickness(4, showBottomLine ? -2 : 0, -100, 0);
+
+        SongArtistContainer.Visibility = !_isSmallTaskbar && !_isVertical && !string.IsNullOrEmpty(_actualArtist)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        BottomProgressContainer.Visibility = showBottomLine && hasProgress ? Visibility.Visible : Visibility.Collapsed;
+        CoverProgressRing.Visibility = mode == 2 && hasProgress ? Visibility.Visible : Visibility.Collapsed;
+
+        if (presentationChanged)
+            UpdateMarquees();
+    }
+
+    private void RefreshSeekbarProgress()
+    {
+        if (_timelineDuration <= TimeSpan.Zero)
+        {
+            UpdateProgressVisuals(0);
+            return;
+        }
+
+        TimeSpan position = _timelinePosition;
+        if (_timelineIsPlaying && _timelineUpdatedAt != default)
+            position += DateTimeOffset.Now - _timelineUpdatedAt;
+
+        double ratio = Math.Clamp(position.TotalSeconds / _timelineDuration.TotalSeconds, 0, 1);
+
+        UpdateProgressVisuals(ratio);
+    }
+
+    private void UpdateProgressVisuals(double ratio)
+    {
+        ratio = Math.Clamp(ratio, 0, 1);
+
+        double bottomWidth = MainBorder.ActualWidth;
+        if (bottomWidth > 0)
+            BottomProgressFill.Width = bottomWidth * ratio;
+
+        UpdateCoverProgressRing(ratio);
+    }
+
+    private void UpdateCoverProgressRing(double ratio)
+    {
+        double size = SongImageBorder.ActualWidth;
+        if (size <= 0 || ratio <= 0)
+        {
+            CoverProgressRing.Data = Geometry.Empty;
+            return;
+        }
+
+        // Album artwork is square, so the progress indicator follows its rounded-square outline.
+        double stroke = CoverProgressRing.StrokeThickness;
+        double inset = stroke / 2;
+        double edge = size - inset;
+        double cornerRadius = Math.Max(0, Math.Min(5, size / 2) - inset);
+        double straight = Math.Max(0, edge - inset - 2 * cornerRadius);
+        double arcLength = Math.PI * cornerRadius / 2;
+        double perimeter = straight * 4 + arcLength * 4;
+        if (perimeter <= 0)
+            return;
+
+        var points = new List<Point>();
+        void AddLine(Point start, Point end, double length)
+        {
+            int steps = Math.Max(1, (int)Math.Ceiling(length / 1.5));
+            for (int i = 0; i <= steps; i++)
+            {
+                double t = (double)i / steps;
+                points.Add(new Point(start.X + (end.X - start.X) * t, start.Y + (end.Y - start.Y) * t));
+            }
+        }
+        void AddCorner(Point center, double startAngle)
+        {
+            int steps = Math.Max(4, (int)Math.Ceiling(90 * cornerRadius / 1.5));
+            for (int i = 0; i <= steps; i++)
+            {
+                double angle = (startAngle + 90.0 * i / steps) * Math.PI / 180;
+                points.Add(new Point(center.X + cornerRadius * Math.Cos(angle), center.Y + cornerRadius * Math.Sin(angle)));
+            }
+        }
+
+        double left = inset;
+        double top = inset;
+        double right = edge;
+        double bottom = edge;
+        AddLine(new Point(left + cornerRadius, top), new Point(right - cornerRadius, top), straight);
+        AddCorner(new Point(right - cornerRadius, top + cornerRadius), -90);
+        AddLine(new Point(right, top + cornerRadius), new Point(right, bottom - cornerRadius), straight);
+        AddCorner(new Point(right - cornerRadius, bottom - cornerRadius), 0);
+        AddLine(new Point(right - cornerRadius, bottom), new Point(left + cornerRadius, bottom), straight);
+        AddCorner(new Point(left + cornerRadius, bottom - cornerRadius), 90);
+        AddLine(new Point(left, bottom - cornerRadius), new Point(left, top + cornerRadius), straight);
+        AddCorner(new Point(left + cornerRadius, top + cornerRadius), 180);
+
+        var sampled = new List<Point>();
+        double targetLength = perimeter * ratio;
+        double travelled = 0;
+        Point previous = points[0];
+        sampled.Add(previous);
+        for (int i = 1; i < points.Count && travelled < targetLength; i++)
+        {
+            Point next = points[i];
+            double segmentLength = (next - previous).Length;
+            if (travelled + segmentLength >= targetLength)
+            {
+                double t = segmentLength <= 0 ? 0 : (targetLength - travelled) / segmentLength;
+                sampled.Add(new Point(previous.X + (next.X - previous.X) * t, previous.Y + (next.Y - previous.Y) * t));
+                break;
+            }
+
+            travelled += segmentLength;
+            sampled.Add(next);
+            previous = next;
+        }
+
+        if (ratio >= 0.9999)
+            sampled.Add(points[0]);
+
+        PathFigure figure = new() { StartPoint = sampled[0], IsClosed = false };
+        if (sampled.Count > 1)
+            figure.Segments.Add(new PolyLineSegment(sampled.Skip(1), true));
+        PathGeometry geometry = new();
+        geometry.Figures.Add(figure);
+        CoverProgressRing.Data = geometry;
+    }
+
+    public void UpdateCoverProgressColor()
+    {
+        if (SettingsManager.Current.UseAlbumArtAsAccentColor && BitmapHelper.SavedDominantColors.Count > 0)
+        {
+            SolidColorBrush brush = BitmapHelper.SavedDominantColors.Last();
+            BottomProgressFill.Background = brush;
+            CoverProgressRing.Stroke = brush;
+        }
+        else
+        {
+            // Restore the XAML DynamicResource values so Windows accent changes keep flowing through.
+            BottomProgressFill.ClearValue(Border.BackgroundProperty);
+            CoverProgressRing.ClearValue(Shape.StrokeProperty);
+        }
+    }
+
     public void ApplyWindowsTheme()
     {
         WindowsThemeDetector.GetWindowsTheme(out _, out var systemTheme);
@@ -215,6 +430,11 @@ public partial class TaskbarWidgetControl : UserControl
 
         SongTitle.Foreground = foreground;
         SongArtist.Foreground = foreground;
+        var progressTrackBrush = new SolidColorBrush(Color.FromArgb(0x40,
+            isDark ? (byte)255 : (byte)0,
+            isDark ? (byte)255 : (byte)0,
+            isDark ? (byte)255 : (byte)0));
+        BottomProgressTrack.Background = progressTrackBrush;
         PreviousButton.Foreground = foreground;
         PlayPauseButton.Foreground = foreground;
         NextButton.Foreground = foreground;
@@ -355,21 +575,14 @@ public partial class TaskbarWidgetControl : UserControl
             logicalWidth = Math.Min(logicalWidth, maxLogicalWidth);
         }
 
-        double newTitleContainerWidth = Math.Max(logicalWidth - coverImageMargin, 0);
-        double newArtistContainerWidth = Math.Max(logicalWidth - coverImageMargin, 0);
+        double newTextContainerWidth = Math.Max(logicalWidth - coverImageMargin, 0);
         bool widthChanged = false;
 
-        if (_cachedTitleContainerWidth != newTitleContainerWidth)
+        if (_cachedTextContainerWidth != newTextContainerWidth)
         {
-            SongTitleContainer.Width = newTitleContainerWidth;
-            _cachedTitleContainerWidth = newTitleContainerWidth;
-            widthChanged = true;
-        }
-
-        if (_cachedArtistContainerWidth != newArtistContainerWidth)
-        {
-            SongArtistContainer.Width = newArtistContainerWidth;
-            _cachedArtistContainerWidth = newArtistContainerWidth;
+            SongTitleContainer.Width = newTextContainerWidth;
+            SongArtistContainer.Width = newTextContainerWidth;
+            _cachedTextContainerWidth = newTextContainerWidth;
             widthChanged = true;
         }
 
@@ -396,154 +609,12 @@ public partial class TaskbarWidgetControl : UserControl
 
     public void UpdateMarquees()
     {
-        double titleAvailableWidth = double.IsNaN(SongTitleContainer.Width) ? 0 : SongTitleContainer.Width;
-        double artistAvailableWidth = double.IsNaN(SongArtistContainer.Width) ? 0 : SongArtistContainer.Width;
-
-        bool isScrollingEnabled = SettingsManager.Current.TaskbarWidgetScrollingEnabled;
-
-        UpdateMarquee(SongTitle, SongTitleContainer, _cachedTitleWidth, titleAvailableWidth, isScrollingEnabled);
-        UpdateMarquee(SongArtist, SongArtistContainer, _cachedArtistWidth, artistAvailableWidth, isScrollingEnabled);
-    }
-
-    private void UpdateMarquee(System.Windows.Controls.TextBlock textBlock, Canvas container, double textWidth, double availableWidth, bool isEnabled)
-    {
-        if (textBlock.RenderTransform as TranslateTransform is not { } transform) return;
-
+        bool isEnabled = SettingsManager.Current.TaskbarWidgetScrollingEnabled;
         int speed = SettingsManager.Current.TaskbarWidgetScrollingTextSpeed;
         bool loopForever = SettingsManager.Current.TaskbarWidgetScrollingTextLoopForever;
-        bool isTitle = textBlock == SongTitle;
-        double containerWidth = container.Width;
 
-        // references moved outside so they may be called in the else block later
-        ref double cachedMaskWidth = ref (isTitle ? ref _cachedTitleOpacityMaskWidth : ref _cachedArtistOpacityMaskWidth);
-        ref LinearGradientBrush? cachedMask = ref (isTitle ? ref _cachedTitleOpacityMask : ref _cachedArtistOpacityMask);
-
-        if (isEnabled && textWidth > availableWidth && containerWidth > 0 && !double.IsNaN(containerWidth))
-        {
-            textBlock.Width = double.NaN;
-            textBlock.TextTrimming = TextTrimming.None;
-
-            string origText = isTitle ? _actualTitle : _actualArtist;
-
-            if (cachedMask == null || Math.Abs(containerWidth - cachedMaskWidth) > 0.5)
-            {
-                // 12.0 is the width in pixels of the gradient fade on the left and right hand edges of the 
-                // text container.
-                double fadeFraction = 12.0 / containerWidth;
-                if (fadeFraction > 0.5) fadeFraction = 0.5;
-
-                cachedMask = new LinearGradientBrush
-                {
-                    StartPoint = new Point(0, 0),
-                    EndPoint = new Point(containerWidth, 0),
-                    MappingMode = BrushMappingMode.Absolute
-                };
-
-                cachedMask.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 0.0));
-                cachedMask.GradientStops.Add(new GradientStop(Color.FromArgb(255, 255, 255, 255), fadeFraction));
-                cachedMask.GradientStops.Add(new GradientStop(Color.FromArgb(255, 255, 255, 255), 1.0 - fadeFraction));
-                cachedMask.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0));
-                cachedMaskWidth = containerWidth;
-            }
-
-            container.OpacityMask = cachedMask;
-
-            if (loopForever)
-            {
-                // continuous looping should have the fades constantly active (as its infinite)
-                cachedMask.GradientStops[0].BeginAnimation(GradientStop.ColorProperty, null);
-                cachedMask.GradientStops[3].BeginAnimation(GradientStop.ColorProperty, null);
-                cachedMask.GradientStops[0].Color = Color.FromArgb(0, 255, 255, 255);
-                cachedMask.GradientStops[3].Color = Color.FromArgb(0, 255, 255, 255);
-
-                // \u00A0 are non-breaking spaces, which prevents WPF from collapsing and/or trimming
-                // them
-                string spacer = "\u00A0\u00A0\u00A0\u00A0\u00A0";
-                textBlock.Text = origText + spacer + origText;
-
-                double spacerWidth = StringWidth.GetStringWidth(spacer, 400);
-                double scrollDistance = textWidth + spacerWidth;
-
-                double durationToScroll = scrollDistance / speed;
-                var animation = new DoubleAnimation
-                {
-                    From = 0,
-                    To = -scrollDistance,
-                    Duration = TimeSpan.FromSeconds(durationToScroll),
-                    RepeatBehavior = RepeatBehavior.Forever
-                };
-
-                transform.BeginAnimation(TranslateTransform.XProperty, animation);
-            }
-            else
-            {
-                // Adding 10 pixels gives extra padding so the text scrolls past the container's edge before
-                // resetting or reversing; this prevents abrupt cutoffs
-                double scrollDistance = textWidth - containerWidth + 10;
-                textBlock.Text = origText;
-
-                double durationSeconds = scrollDistance / speed;
-                double pauseDuration = 2.0; // wait 2 seconds at the start and end of the scroll
-                double tWaitStart = pauseDuration;
-                double tScrollEnd = tWaitStart + durationSeconds;
-                double tWaitEnd = tScrollEnd + pauseDuration;
-                double tScrollBackEnd = tWaitEnd + durationSeconds;
-                double tTotalCycle = tScrollBackEnd + pauseDuration;
-
-                var animation = new DoubleAnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
-                animation.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-                animation.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tWaitStart))));
-                animation.KeyFrames.Add(new LinearDoubleKeyFrame(-scrollDistance, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tScrollEnd))));
-                animation.KeyFrames.Add(new LinearDoubleKeyFrame(-scrollDistance, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tWaitEnd))));
-                animation.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tScrollBackEnd))));
-                animation.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tTotalCycle))));
-
-                // sync fades with the "ping pong" movement
-                Color transparentWhite = Color.FromArgb(0, 255, 255, 255);
-                Color solidWhite = Color.FromArgb(255, 255, 255, 255);
-
-                // 300 ms is the capped duration for the fade transition; we clamp it so that the fade animation
-                // doesn't overlap with the scroll animation on certain shorter texts
-                TimeSpan fadeTime = TimeSpan.FromMilliseconds(Math.Min(300, durationSeconds * 1000 / 2.0));
-
-                var leftColorAnim = new ColorAnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
-                leftColorAnim.KeyFrames.Add(new DiscreteColorKeyFrame(solidWhite, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-                leftColorAnim.KeyFrames.Add(new LinearColorKeyFrame(solidWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tWaitStart))));
-                leftColorAnim.KeyFrames.Add(new LinearColorKeyFrame(transparentWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tWaitStart) + fadeTime)));
-                leftColorAnim.KeyFrames.Add(new LinearColorKeyFrame(transparentWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tScrollBackEnd) - fadeTime)));
-                leftColorAnim.KeyFrames.Add(new LinearColorKeyFrame(solidWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tScrollBackEnd))));
-                leftColorAnim.KeyFrames.Add(new LinearColorKeyFrame(solidWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tTotalCycle))));
-
-                var rightColorAnim = new ColorAnimationUsingKeyFrames { RepeatBehavior = RepeatBehavior.Forever };
-                rightColorAnim.KeyFrames.Add(new DiscreteColorKeyFrame(transparentWhite, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-                rightColorAnim.KeyFrames.Add(new LinearColorKeyFrame(transparentWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tScrollEnd) - fadeTime)));
-                rightColorAnim.KeyFrames.Add(new LinearColorKeyFrame(solidWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tScrollEnd))));
-                rightColorAnim.KeyFrames.Add(new LinearColorKeyFrame(solidWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tWaitEnd))));
-                rightColorAnim.KeyFrames.Add(new LinearColorKeyFrame(transparentWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tWaitEnd) + fadeTime)));
-                rightColorAnim.KeyFrames.Add(new LinearColorKeyFrame(transparentWhite, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(tTotalCycle))));
-
-                cachedMask.GradientStops[0].BeginAnimation(GradientStop.ColorProperty, leftColorAnim);
-                cachedMask.GradientStops[3].BeginAnimation(GradientStop.ColorProperty, rightColorAnim);
-
-                transform.BeginAnimation(TranslateTransform.XProperty, animation);
-            }
-        }
-        else
-        {
-            if (cachedMask != null)
-            {
-                // Prevent memory leaks and/or unwanted behavior by clearing the color animations when the mask is hidden
-                cachedMask.GradientStops[0].BeginAnimation(GradientStop.ColorProperty, null);
-                cachedMask.GradientStops[3].BeginAnimation(GradientStop.ColorProperty, null);
-            }
-
-            transform.BeginAnimation(TranslateTransform.XProperty, null);
-            transform.X = 0;
-            textBlock.Text = isTitle ? _actualTitle : _actualArtist;
-            textBlock.Width = containerWidth;
-            textBlock.TextTrimming = TextTrimming.CharacterEllipsis;
-            container.OpacityMask = null;
-        }
+        _titleMarquee.Update(_actualTitle, SongTitleContainer.Width, isEnabled, speed, loopForever, _cachedTitleWidth);
+        _artistMarquee.Update(_actualArtist, SongArtistContainer.Width, isEnabled, speed, loopForever, _cachedArtistWidth);
     }
 
     public void UpdateUi(string title, string artist, BitmapImage? icon, GlobalSystemMediaTransportControlsSessionPlaybackStatus? playbackStatus, GlobalSystemMediaTransportControlsSessionPlaybackControls? playbackControls = null, ImageSource? mediaPlayerIcon = null)
@@ -557,9 +628,14 @@ public partial class TaskbarWidgetControl : UserControl
                 _actualArtist = string.Empty;
                 _songInfoTooltip = string.Empty;
                 _appVolume = null;
+                _timelinePosition = TimeSpan.Zero;
+                _timelineDuration = TimeSpan.Zero;
+                _timelineIsPlaying = false;
+                _seekbarTimer.Stop();
                 MediaPlayerIconImage.Source = null;
                 MediaPlayerIconImage.Visibility = Visibility.Collapsed;
                 UpdateAlbumArtCutoutMask(false);
+                SongImagePlaceholder.SetResourceReference(ForegroundProperty, "MicaWPF.Brushes.SystemAccentColorTertiary");
 
                 if (SettingsManager.Current.TaskbarWidgetHideCompletely)
                 {
@@ -581,6 +657,7 @@ public partial class TaskbarWidgetControl : UserControl
                 MainBorder.Background = new SolidColorBrush(Colors.Transparent);
                 MainBorder.Background.Opacity = 0;
                 TopBorder.BorderBrush = Brushes.Transparent;
+                UpdateSeekbarPresentation();
 
                 Visibility = Visibility.Visible;
             });
@@ -634,6 +711,8 @@ public partial class TaskbarWidgetControl : UserControl
                 _actualTitle = newTitle;
                 _actualArtist = newArtist;
 
+                _timelinePosition = TimeSpan.Zero;
+                _timelineDuration = TimeSpan.Zero;
                 SongTitle.Text = _actualTitle;
                 SongArtist.Text = _actualArtist;
             }
@@ -655,6 +734,7 @@ public partial class TaskbarWidgetControl : UserControl
                 BitmapHelper.SavedDominantColors.Last()
                 : (SolidColorBrush)Application.Current.TryFindResource("MicaWPF.Brushes.SystemAccentColorTertiary");
             SongImagePlaceholder.Foreground = brush;
+            UpdateCoverProgressColor();
 
             if (icon != null)
             {
@@ -699,6 +779,8 @@ public partial class TaskbarWidgetControl : UserControl
             ControlsStackPanel.Visibility = SettingsManager.Current.TaskbarWidgetControlsEnabled
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+
+            UpdateSeekbarPresentation();
 
             Visibility = Visibility.Visible;
         });
