@@ -7,7 +7,7 @@
   "targets": {
     ".NETCoreApp,Version=v10.0": {},
     ".NETCoreApp,Version=v10.0/win-x64": {
-      "FluentFlyout/2.17.0": {
+      "FluentFlyout/2.18.0": {
         "dependencies": {
           "CommunityToolkit.Mvvm": "8.4.2",
           "Dubya.WindowsMediaController": "2.5.6",
@@ -18,7 +18,7 @@
           "NAudio": "2.3.0",
           "NLog": "6.1.3",
           "WPF-UI.Tray": "4.3.0",
-          "unchihugo.WPF-UI": "4.4.2",
+          "unchihugo.WPF-UI": "4.4.3",
           "runtimepack.Microsoft.Windows.SDK.NET.Ref": "10.0.22000.87"
         },
         "runtime": {
@@ -248,14 +248,14 @@
           }
         }
       },
-      "unchihugo.WPF-UI/4.4.2": {
+      "unchihugo.WPF-UI/4.4.3": {
         "dependencies": {
           "WPF-UI.Abstractions": "4.3.0"
         },
         "runtime": {
           "lib/net10.0-windows7.0/Wpf.Ui.dll": {
-            "assemblyVersion": "4.4.1.0",
-            "fileVersion": "4.4.1.0",
+            "assemblyVersion": "4.4.3.0",
+            "fileVersion": "4.4.3.0",
             "localPath": "Wpf.Ui.dll"
           }
         }
@@ -281,7 +281,7 @@
     }
   },
   "libraries": {
-    "FluentFlyout/2.17.0": {
+    "FluentFlyout/2.18.0": {
       "type": "project",
       "serviceable": false,
       "sha512": ""
@@ -417,12 +417,12 @@
       "path": "stfu/0.1.1",
       "hashPath": "stfu.0.1.1.nupkg.sha512"
     },
-    "unchihugo.WPF-UI/4.4.2": {
+    "unchihugo.WPF-UI/4.4.3": {
       "type": "package",
       "serviceable": true,
-      "sha512": "sha512-/Ul7mpQ/AHEO8XZU+H+sq385a39uRbwg6/1/CiRDLv8/3KMt1Q1xDnYTIMfGGx5/rj/9p9yCWgSXNvZL5dQJgQ==",
-      "path": "unchihugo.wpf-ui/4.4.2",
-      "hashPath": "unchihugo.wpf-ui.4.4.2.nupkg.sha512"
+      "sha512": "sha512-mcOR2swsrmszq2ssiKVcuqxxJiegNqgXZ3UibALUdBdXpf7zMaCfRVAPbWIaJRCPMfn84e4sF26B0a4YXkfZfw==",
+      "path": "unchihugo.wpf-ui/4.4.3",
+      "hashPath": "unchihugo.wpf-ui.4.4.3.nupkg.sha512"
     },
     "WPF-UI.Abstractions/4.3.0": {
       "type": "package",
