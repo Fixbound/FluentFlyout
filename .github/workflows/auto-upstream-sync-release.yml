@@ -71,15 +71,57 @@ jobs:
           git fetch upstream --tags
 
           $target = $env:TARGET_TAG
+          $preMergeSha = git rev-parse HEAD
           Write-Host "Attempting merge of upstream tag $target into master..."
-          git merge $target -m "Merge upstream release $target" --allow-unrelated-histories -X ours
+          git merge --no-commit --no-ff $target --allow-unrelated-histories -X ours
           if ($LASTEXITCODE -ne 0) {
             Write-Warning "Merge had conflicts. Resolving with -X ours..."
             git checkout --ours .
-            git add -A
-            git commit -m "Resolved conflicts favoring fork patch" --allow-empty
           }
+
+          # Protect fork workflows so GITHUB_TOKEN can push without `workflows` permission
+          $changedWorkflows = git diff --name-only $preMergeSha -- .github/workflows/
+          if ($changedWorkflows) {
+            Write-Host "Reverting upstream workflow changes:"
+            $changedWorkflows | ForEach-Object {
+              Write-Host "  - $_"
+              git cat-file -e "${preMergeSha}:$_" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                git checkout $preMergeSha -- $_
+              } else {
+                git rm -f --ignore-unmatch $_
+              }
+            }
+          }
+
+          git add -A
+          git commit -m "Merge upstream release $target" --allow-empty
           Write-Host "Merge completed."
+
+      - name: Verify Premium Unlock Patch
+        if: env.SHOULD_BUILD == 'true'
+        shell: pwsh
+        run: |
+          $licenseFile = "FluentFlyoutWPF/Classes/LicenseManager.cs"
+          $licenseText = Get-Content $licenseFile -Raw
+
+          if ($licenseText -notmatch '(?s)#if\s+GITHUB_RELEASE.*?_isStoreVersion\s*=\s*false;.*?_isPremiumUnlocked\s*=\s*true;.*?return;.*?#endif') {
+            throw "Premium unlock patch (#if GITHUB_RELEASE) is missing or altered in $licenseFile!"
+          }
+
+          $mainFile = "FluentFlyoutWPF/MainWindow.xaml.cs"
+          $mainText = Get-Content $mainFile -Raw
+          if ($mainText -notmatch 'SettingsManager\.Current\.IsPremiumUnlocked\s*=\s*LicenseManager\.Instance\.IsPremiumUnlocked;' -or
+              $mainText -notmatch 'SettingsManager\.Current\.IsStoreVersion\s*=\s*LicenseManager\.Instance\.IsStoreVersion;') {
+            throw "License sync to SettingsManager.Current is missing or altered in $mainFile!"
+          }
+
+          $csprojText = Get-Content "FluentFlyoutWPF/FluentFlyout.csproj" -Raw
+          if ($csprojText -notmatch '<DefineConstants>GITHUB_RELEASE</DefineConstants>') {
+            throw "GITHUB_RELEASE DefineConstants is missing in FluentFlyout.csproj!"
+          }
+
+          Write-Host "Premium unlock patch verified successfully."
 
       - name: Setup .NET SDK 10.x
         if: env.SHOULD_BUILD == 'true'
@@ -137,6 +179,12 @@ jobs:
         run: |
           git add FluentFlyoutWPF/FluentFlyout.csproj FluentFlyout_Setup.iss
           git commit -m "Automated build: Sync upstream release $env:TARGET_TAG with patch" -a --allow-empty
+
+          $workflowChanges = git diff --name-only origin/master..HEAD -- .github/workflows/
+          if ($workflowChanges) {
+            throw "Refusing to push workflow changes with GITHUB_TOKEN: $workflowChanges"
+          }
+
           git push origin master
 
       - name: Compute SHA-256 and Publish Release to Fixbound/FluentFlyout
